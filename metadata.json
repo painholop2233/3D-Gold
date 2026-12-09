@@ -1,0 +1,6 @@
+{
+  "name": "Cylindrical Market Chrono",
+  "description": "Interactive 3D cylindrical minute-candle stock chart where cylinder volume encodes hourly trading volume and Y-axis coordinates map start and end prices across a 60-minute range.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
