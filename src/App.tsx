@@ -13,6 +13,7 @@ import { CandlestickCanvasChart } from './components/CandlestickCanvasChart';
 import { ControlDock } from './components/ControlDock';
 import { MathGuideModal } from './components/MathGuideModal';
 import {
+  computeCylindricalDiagnostics,
   computeCylindricalMetrics,
   CylindricalMappingConfig,
   getTransformedCandles,
@@ -86,10 +87,12 @@ export default function App() {
   const [dayLoading, setDayLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Live streaming controls
+  // Live streaming controls (once per minute / 60s cadence)
   const [liveEnabled, setLiveEnabled] = useState<boolean>(true);
   const [streamStatus, setStreamStatus] = useState<'connected' | 'reconnecting' | 'paused'>('reconnecting');
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [nextUpdateSec, setNextUpdateSec] = useState<number>(60);
+  const [priceFlash, setPriceFlash] = useState<'up' | 'down' | null>(null);
 
   // Filters & 2D chart options
   const [monthFilter, setMonthFilter] = useState<string>('all');
@@ -103,6 +106,7 @@ export default function App() {
   const [unwrapTarget, setUnwrapTarget] = useState<number>(0);
   const [radialVolumeEncoding, setRadialVolumeEncoding] = useState<boolean>(true);
   const [showVolumeShell, setShowVolumeShell] = useState<boolean>(true);
+  const [showAnalysisVector, setShowAnalysisVector] = useState<boolean>(true);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('isometric');
   const [cameraPresetNonce, setCameraPresetNonce] = useState<number>(0);
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
@@ -112,14 +116,49 @@ export default function App() {
 
   const selectedDateRef = useRef<string>(selectedDate);
   selectedDateRef.current = selectedDate;
+  const prevPriceRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const lastTickReceivedAtRef = useRef<number>(Date.now());
+  const backupInFlightRef = useRef<boolean>(false);
+
+  const commitQuote = useCallback((nextQuote: ComexQuote) => {
+    setQuote((prev) => {
+      if (prev && nextQuote.marketTime < prev.marketTime) {
+        return prev;
+      }
+      const prevPrice = prevPriceRef.current;
+      if (prevPrice !== null && nextQuote.regularMarketPrice !== prevPrice) {
+        setPriceFlash(nextQuote.regularMarketPrice > prevPrice ? 'up' : 'down');
+        if (flashTimerRef.current !== null) {
+          window.clearTimeout(flashTimerRef.current);
+        }
+        flashTimerRef.current = window.setTimeout(() => {
+          setPriceFlash(null);
+        }, 900);
+      }
+      prevPriceRef.current = nextQuote.regularMarketPrice;
+      return { ...nextQuote };
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
 
   const fetchYtd = useCallback(async (force = false) => {
     try {
-      const res = await fetch(`/api/comex-gold/ytd${force ? '?force=1' : ''}`);
+      const res = await fetch(
+        `/api/comex-gold/ytd?${force ? 'force=1&' : ''}_=${Date.now()}`,
+        { cache: 'no-store' },
+      );
       if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
       const json = (await res.json()) as ComexYtdResponse;
       setYtdData(json);
-      setQuote(json.quote);
+      commitQuote(json.quote);
       setLastUpdatedAt(Date.now());
       setErrorMessage(null);
 
@@ -136,19 +175,20 @@ export default function App() {
     } finally {
       setYtdLoading(false);
     }
-  }, []);
+  }, [commitQuote]);
 
   const fetchDay = useCallback(async (date: string, force = false) => {
     if (!date) return;
     setDayLoading(true);
     try {
       const res = await fetch(
-        `/api/comex-gold/day?date=${encodeURIComponent(date)}${force ? '&force=1' : ''}`,
+        `/api/comex-gold/day?date=${encodeURIComponent(date)}${force ? '&force=1' : ''}&_=${Date.now()}`,
+        { cache: 'no-store' },
       );
       if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
       const json = (await res.json()) as ComexDayResponse;
       setDayData(json);
-      setQuote(json.quote);
+      commitQuote(json.quote);
       setLastUpdatedAt(Date.now());
       setErrorMessage(null);
     } catch (err) {
@@ -156,7 +196,7 @@ export default function App() {
     } finally {
       setDayLoading(false);
     }
-  }, []);
+  }, [commitQuote]);
 
   // Initial YTD load
   useEffect(() => {
@@ -172,7 +212,75 @@ export default function App() {
     }
   }, [selectedDate, fetchDay]);
 
-  // Real-time Server-Sent Events (SSE) online updates as time progresses
+  const applyStreamPayload = useCallback((payload: ComexStreamPayload) => {
+    lastTickReceivedAtRef.current = Date.now();
+    setStreamStatus('connected');
+    commitQuote(payload.quote);
+    setLastUpdatedAt(Date.now());
+    setNextUpdateSec(payload.updateIntervalSec || 60);
+    setErrorMessage(null);
+
+    // Merge latest daily candle into YTD series
+    if (payload.latestDailyCandle) {
+      setYtdData((prev) => {
+        if (!prev) return prev;
+        const list = [...prev.dailyCandles];
+        const idx = list.findIndex((c) => c.date === payload.latestDailyCandle!.date);
+        if (idx >= 0) list[idx] = payload.latestDailyCandle!;
+        else list.push(payload.latestDailyCandle!);
+
+        const tenMinSet = new Set(prev.tenMinAvailableDates);
+        tenMinSet.add(payload.todayDate);
+
+        return {
+          ...prev,
+          quote: payload.quote,
+          dailyCandles: list,
+          tenMinAvailableDates: Array.from(tenMinSet).sort(),
+          latestDate: payload.todayDate,
+        };
+      });
+    }
+
+    // If the user is currently viewing today's 10-minute chart, merge live 10m bars seamlessly
+    if (
+      selectedDateRef.current === payload.todayDate &&
+      payload.todayTenMinCandles.length > 0
+    ) {
+      setDayData((prev) => {
+        if (!prev || prev.date !== payload.todayDate) return prev;
+        const map = new Map<number, ComexCandle>();
+        for (const c of prev.candles) map.set(c.timestamp, c);
+        for (const c of payload.todayTenMinCandles) map.set(c.timestamp, c);
+        const merged = Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp);
+        return {
+          ...prev,
+          granularity: '10m',
+          candles: merged,
+          quote: payload.quote,
+        };
+      });
+    }
+  }, [commitQuote]);
+
+  const fetchLiveNow = useCallback(async () => {
+    if (backupInFlightRef.current) return;
+    backupInFlightRef.current = true;
+    try {
+      const res = await fetch(`/api/comex-gold/live?force=1&_=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const payload = (await res.json()) as ComexStreamPayload;
+      applyStreamPayload(payload);
+    } catch {
+      // Transient network errors recover on next 60s tick
+    } finally {
+      backupInFlightRef.current = false;
+    }
+  }, [applyStreamPayload]);
+
+  // Once-per-minute (60s) online price & candle updates via SSE + 60s fallback poll
   useEffect(() => {
     if (!liveEnabled) {
       setStreamStatus('paused');
@@ -180,56 +288,14 @@ export default function App() {
     }
 
     setStreamStatus('reconnecting');
+    setNextUpdateSec(60);
+    lastTickReceivedAtRef.current = Date.now();
     const source = new EventSource('/api/comex-gold/stream');
 
     const handleTick = (ev: MessageEvent) => {
       try {
         const payload = JSON.parse(ev.data) as ComexStreamPayload;
-        setStreamStatus('connected');
-        setQuote(payload.quote);
-        setLastUpdatedAt(Date.now());
-
-        // Merge latest daily candle into YTD series
-        if (payload.latestDailyCandle) {
-          setYtdData((prev) => {
-            if (!prev) return prev;
-            const list = [...prev.dailyCandles];
-            const idx = list.findIndex((c) => c.date === payload.latestDailyCandle!.date);
-            if (idx >= 0) list[idx] = payload.latestDailyCandle!;
-            else list.push(payload.latestDailyCandle!);
-
-            const tenMinSet = new Set(prev.tenMinAvailableDates);
-            tenMinSet.add(payload.todayDate);
-
-            return {
-              ...prev,
-              quote: payload.quote,
-              dailyCandles: list,
-              tenMinAvailableDates: Array.from(tenMinSet).sort(),
-              latestDate: payload.todayDate,
-            };
-          });
-        }
-
-        // If the user is currently viewing today's 10-minute chart, merge live 10m bars seamlessly
-        if (
-          selectedDateRef.current === payload.todayDate &&
-          payload.todayTenMinCandles.length > 0
-        ) {
-          setDayData((prev) => {
-            if (!prev || prev.date !== payload.todayDate) return prev;
-            const map = new Map<number, ComexCandle>();
-            for (const c of prev.candles) map.set(c.timestamp, c);
-            for (const c of payload.todayTenMinCandles) map.set(c.timestamp, c);
-            const merged = Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp);
-            return {
-              ...prev,
-              granularity: '10m',
-              candles: merged,
-              quote: payload.quote,
-            };
-          });
-        }
+        applyStreamPayload(payload);
       } catch {
         // Ignore malformed tick frame
       }
@@ -241,11 +307,22 @@ export default function App() {
       setStreamStatus('reconnecting');
     };
 
+    // Synchronized 1s countdown; triggers live fallback fetch if 60s elapses without an SSE frame
+    const tickTimerId = window.setInterval(() => {
+      const elapsedSec = Math.floor((Date.now() - lastTickReceivedAtRef.current) / 1000);
+      const remaining = Math.max(0, 60 - elapsedSec);
+      setNextUpdateSec(remaining);
+      if (elapsedSec >= 60) {
+        void fetchLiveNow();
+      }
+    }, 1000);
+
     return () => {
       source.removeEventListener('tick', handleTick);
       source.close();
+      clearInterval(tickTimerId);
     };
-  }, [liveEnabled]);
+  }, [liveEnabled, applyStreamPayload, fetchLiveNow]);
 
   // Keyboard shortcut 'H' for 3D dock collapse
   useEffect(() => {
@@ -301,6 +378,22 @@ export default function App() {
     [cylinderSession, cylinderConfig],
   );
 
+  const cylinderDiagnostics = useMemo(
+    () =>
+      computeCylindricalDiagnostics(
+        cylinderSession,
+        cylinderMetrics,
+        cylinderConfig.volumeMultiplier,
+        cylinderConfig.spreadMultiplier,
+      ),
+    [
+      cylinderSession,
+      cylinderMetrics,
+      cylinderConfig.volumeMultiplier,
+      cylinderConfig.spreadMultiplier,
+    ],
+  );
+
   const cylinderTransformedCandles = useMemo(
     () =>
       getTransformedCandles(
@@ -322,6 +415,8 @@ export default function App() {
     ytdData?.tenMinAvailableDates[ytdData.tenMinAvailableDates.length - 1] ?? '';
 
   const handleManualRefresh = () => {
+    setNextUpdateSec(60);
+    void fetchLiveNow();
     void fetchYtd(true);
     if (selectedDate) void fetchDay(selectedDate, true);
   };
@@ -344,7 +439,15 @@ export default function App() {
 
           {quote && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-tabular">
-              <span className="text-base font-semibold text-white">
+              <span
+                className={`text-base font-semibold transition-colors duration-300 ${
+                  priceFlash === 'up'
+                    ? 'text-emerald-300'
+                    : priceFlash === 'down'
+                      ? 'text-rose-300'
+                      : 'text-white'
+                }`}
+              >
                 ${quote.regularMarketPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
               <span className={priceUp ? 'text-emerald-400' : 'text-rose-400'}>
@@ -358,7 +461,7 @@ export default function App() {
               <span className="hidden md:inline text-slate-400">
                 Vol {quote.dayVolume.toLocaleString()}
               </span>
-              <span className="hidden xl:inline text-slate-500">
+              <span className="hidden sm:inline text-slate-500">
                 ET {formatTimeFromUnix(quote.marketTime)}
               </span>
             </div>
@@ -404,14 +507,14 @@ export default function App() {
                   : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
                 : 'border-slate-800 bg-[#070a0f] text-slate-400 hover:text-slate-200'
             }`}
-            title="Toggle online COMEX Gold live streaming updates (15s)"
+            title="Toggle online COMEX Gold price updates once per minute (60s)"
           >
             <Activity className="h-3.5 w-3.5" />
-            <span>
+            <span className="font-mono-tabular">
               {!liveEnabled
-                ? 'Stream Paused'
+                ? '1m Updates Off'
                 : streamStatus === 'connected'
-                  ? 'Live Online'
+                  ? `Live 1m · ${String(nextUpdateSec).padStart(2, '0')}s`
                   : 'Connecting'}
             </span>
           </button>
@@ -727,6 +830,7 @@ export default function App() {
             unwrapTarget={unwrapTarget}
             radialVolumeEncoding={radialVolumeEncoding}
             showVolumeShell={showVolumeShell}
+            showAnalysisVector={showAnalysisVector}
             viewMode="single"
             cameraPreset={cameraPreset}
             cameraPresetNonce={cameraPresetNonce}
@@ -809,6 +913,9 @@ export default function App() {
             activeSessionId={cylinderSession.id}
             onSelectSession={() => {}}
             config={cylinderConfig}
+            diagnostics={cylinderDiagnostics}
+            showAnalysisVector={showAnalysisVector}
+            onToggleAnalysisVector={() => setShowAnalysisVector((v) => !v)}
             onChangeHeightBasis={(basis: VolumeHeightBasis) =>
               setCylinderConfig((prev) => ({ ...prev, heightBasis: basis }))
             }
@@ -835,6 +942,7 @@ export default function App() {
               setUnwrapTarget(0);
               setRadialVolumeEncoding(true);
               setShowVolumeShell(true);
+              setShowAnalysisVector(true);
               setSelectedSlot(null);
               setCameraPreset('isometric');
               setCameraPresetNonce((n) => n + 1);

@@ -115,6 +115,26 @@ export const MathGuideModal: React.FC<MathGuideModalProps> = ({
               ), while low volume over a large price swing produces a tall, slender cylinder.
             </p>
           </div>
+
+          <div>
+            <h3 className="font-display text-sm font-semibold text-violet-400">
+              4. Analyzing the 3D Cylinder for Next-Day Price Movement
+            </h3>
+            <ul className="mt-1.5 list-disc space-y-1.5 pl-5 text-slate-300">
+              <li>
+                <span className="font-medium text-white">Aspect Ratio (2R / H) — Compression vs. Exhaustion:</span>{' '}
+                A wide, flat drum (<span className="font-mono-tabular">2R/H &gt; 1.8</span>) indicates heavy volume absorbed inside a tight start-to-end range, signaling directional energy coiled for next-day expansion. A tall, slender spindle (<span className="font-mono-tabular">2R/H &lt; 0.75</span>) shows price stretching on thin liquidity, raising mean-reversion risk.
+              </li>
+              <li>
+                <span className="font-medium text-white">3D Volume Centroid vs. End Y:</span>{' '}
+                The violet centroid sphere inside the cylinder marks the volume-weighted center of mass across <span className="font-mono-tabular">(x, y, z)</span>. When <span className="font-mono-tabular">y_end</span> settles above the centroid and VWAP near the upper cap (<span className="font-mono-tabular">CLV &gt; +0.3</span>), buyers hold net profit into the close, favoring bullish follow-through.
+              </li>
+              <li>
+                <span className="font-medium text-white">Final-Quarter Sector (θ ∈ [270°, 360°)) &amp; Pitch α:</span>{' '}
+                Strong volume concentration and positive helix pitch <span className="font-mono-tabular">α = atan(Δy / 2πR)</span> in the closing quadrant of the cylinder measure whether institutional flow accelerated into the settlement or faded back toward <span className="font-mono-tabular">y_start</span>.
+              </li>
+            </ul>
+          </div>
         </div>
       </div>
     </div>

@@ -351,3 +351,131 @@ export function computeCylindricalMetrics(
     minuteToAngle: (minute: number) => (minute / 60) * Math.PI * 2,
   };
 }
+
+export interface CylindricalForecastDiagnostics {
+  aspectRatio: number; // (2 * R) / drumHeight
+  closeLocationValue: number; // -1 (at low) to +1 (at high)
+  closeVsVwapPct: number;
+  lateQuarterVolumeSharePct: number; // % volume in final 25% of cylinder
+  lateQuarterReturnPct: number;
+  helixPitchDeg: number; // atan((yEnd - yStart) / (2*pi*R))
+  centroidX: number;
+  centroidY: number;
+  centroidZ: number;
+  centroidPrice: number;
+  centroidAngleDeg: number;
+  biasLabel:
+    | 'Bullish Continuation Bias'
+    | 'Bearish Supply Pressure'
+    | 'Compression / Breakout Watch'
+    | 'Exhaustion / Mean-Reversion Watch'
+    | 'Balanced Consolidation';
+  biasTone: 'bull' | 'bear' | 'neutral';
+  rationale: string;
+}
+
+export function computeCylindricalDiagnostics(
+  session: HourlySession,
+  metrics: CylindricalMetrics,
+  volumeMultiplier = 1,
+  spreadMultiplier = 1,
+): CylindricalForecastDiagnostics {
+  const { candles, startPrice, endPrice, minPrice, maxPrice, vwap } = getTransformedCandles(
+    session,
+    volumeMultiplier,
+    spreadMultiplier,
+  );
+
+  const count = Math.max(1, candles.length);
+  const priceSpan = Math.max(0.01, maxPrice - minPrice);
+  const closeLocationValue = ((endPrice - minPrice) / priceSpan) * 2 - 1;
+  const closeVsVwapPct = vwap > 0 ? ((endPrice - vwap) / vwap) * 100 : 0;
+
+  // 3D Volume-Weighted Center of Mass inside the cylinder
+  let sumVol = 0;
+  let sumVX = 0;
+  let sumVY = 0;
+  let sumVZ = 0;
+  let sumVPrice = 0;
+  let lateVol = 0;
+
+  const lateStartIdx = Math.floor(count * 0.75);
+
+  candles.forEach((c, idx) => {
+    const phi = ((idx - (count - 1) / 2) / count) * Math.PI * 2;
+    const x = metrics.radius * Math.sin(phi);
+    const z = metrics.radius * Math.cos(phi);
+    const typicalPrice = (c.high + c.low + c.close) / 3;
+    const y = metrics.priceToY(typicalPrice);
+    const w = Math.max(1, c.volume);
+
+    sumVol += w;
+    sumVX += w * x;
+    sumVY += w * y;
+    sumVZ += w * z;
+    sumVPrice += w * typicalPrice;
+
+    if (idx >= lateStartIdx) {
+      lateVol += w;
+    }
+  });
+
+  const centroidX = sumVX / Math.max(1, sumVol);
+  const centroidY = sumVY / Math.max(1, sumVol);
+  const centroidZ = sumVZ / Math.max(1, sumVol);
+  const centroidPrice = sumVPrice / Math.max(1, sumVol);
+
+  // Convert centroid XZ angle back to 0..360 degree progression
+  const rawAngleRad = Math.atan2(centroidX, centroidZ); // -PI..PI centered at 0.5*count
+  const centroidAngleDeg = ((rawAngleRad + Math.PI) / (2 * Math.PI)) * 360;
+
+  const lateQuarterVolumeSharePct = (lateVol / Math.max(1, sumVol)) * 100;
+  const lateAnchor = candles[lateStartIdx]?.open ?? startPrice;
+  const lateQuarterReturnPct = lateAnchor > 0 ? ((endPrice - lateAnchor) / lateAnchor) * 100 : 0;
+
+  const aspectRatio = (2 * metrics.radius) / Math.max(0.1, metrics.drumHeight);
+  const circumference = 2 * Math.PI * metrics.radius;
+  const helixPitchDeg = (Math.atan2(metrics.yEnd - metrics.yStart, circumference) * 180) / Math.PI;
+
+  // Deterministic geometric regime synthesis
+  let biasLabel: CylindricalForecastDiagnostics['biasLabel'] = 'Balanced Consolidation';
+  let biasTone: CylindricalForecastDiagnostics['biasTone'] = 'neutral';
+  let rationale =
+    'Price closed near volume-weighted equilibrium (VWAP) with balanced radial mass across the cylinder.';
+
+  if (aspectRatio >= 1.85 && Math.abs(closeLocationValue) < 0.45) {
+    biasLabel = 'Compression / Breakout Watch';
+    biasTone = 'neutral';
+    rationale = `Wide drum (2R/H = ${aspectRatio.toFixed(2)}) shows heavy volume absorbed in a tight start-to-end Y-range, priming volatility expansion next session.`;
+  } else if (aspectRatio <= 0.72 && Math.abs(closeVsVwapPct) > 0.6) {
+    biasLabel = 'Exhaustion / Mean-Reversion Watch';
+    biasTone = closeVsVwapPct > 0 ? 'bear' : 'bull';
+    rationale = `Slender cylinder (2R/H = ${aspectRatio.toFixed(2)}) indicates a large Y-displacement on relatively thin volume, raising next-day reversion risk toward $${vwap.toFixed(1)}.`;
+  } else if (closeLocationValue >= 0.32 && closeVsVwapPct >= 0 && lateQuarterReturnPct >= 0) {
+    biasLabel = 'Bullish Continuation Bias';
+    biasTone = 'bull';
+    rationale = `End price ($${endPrice.toFixed(2)}) sits above VWAP ($${vwap.toFixed(2)}) near the upper cap (CLV +${closeLocationValue.toFixed(2)}) with positive final-sector pitch.`;
+  } else if (closeLocationValue <= -0.32 && closeVsVwapPct <= 0 && lateQuarterReturnPct <= 0) {
+    biasLabel = 'Bearish Supply Pressure';
+    biasTone = 'bear';
+    rationale = `End price ($${endPrice.toFixed(2)}) closed below volume-weighted center ($${centroidPrice.toFixed(2)}, CLV ${closeLocationValue.toFixed(2)}), leaving overhead supply.`;
+  }
+
+  return {
+    aspectRatio,
+    closeLocationValue,
+    closeVsVwapPct,
+    lateQuarterVolumeSharePct,
+    lateQuarterReturnPct,
+    helixPitchDeg,
+    centroidX,
+    centroidY,
+    centroidZ,
+    centroidPrice,
+    centroidAngleDeg,
+    biasLabel,
+    biasTone,
+    rationale,
+  };
+}
+

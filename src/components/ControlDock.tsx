@@ -1,19 +1,23 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, RotateCcw } from 'lucide-react';
 import {
+  CylindricalForecastDiagnostics,
   CylindricalMappingConfig,
   HourlySession,
   VolumeHeightBasis,
 } from '../math/cylindricalChartMath';
 import { CameraPreset, ViewMode } from '../three/CylindricalChartViewport';
 
-type DockTab = 'geometry' | 'volume' | 'camera';
+type DockTab = 'geometry' | 'signals' | 'volume' | 'camera';
 
 interface ControlDockProps {
   sessions: HourlySession[];
   activeSessionId: string;
   onSelectSession: (id: string) => void;
   config: CylindricalMappingConfig;
+  diagnostics?: CylindricalForecastDiagnostics;
+  showAnalysisVector?: boolean;
+  onToggleAnalysisVector?: () => void;
   onChangeHeightBasis: (basis: VolumeHeightBasis) => void;
   onChangeVolumeMultiplier: (val: number) => void;
   onChangeSpreadMultiplier: (val: number) => void;
@@ -36,6 +40,9 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   activeSessionId,
   onSelectSession,
   config,
+  diagnostics,
+  showAnalysisVector = true,
+  onToggleAnalysisVector,
   onChangeHeightBasis,
   onChangeVolumeMultiplier,
   onChangeSpreadMultiplier,
@@ -52,7 +59,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   collapsed,
   onToggleCollapsed,
 }) => {
-  const [activeTab, setActiveTab] = useState<DockTab>('geometry');
+  const [activeTab, setActiveTab] = useState<DockTab>('signals');
 
   return (
     <div
@@ -80,6 +87,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           <div className="flex items-center gap-1 rounded-lg bg-[#070a0f] p-1 border border-slate-800/80">
             {(
               [
+                { id: 'signals', label: 'Next-Day Signals' },
                 { id: 'geometry', label: 'Session & Geometry' },
                 { id: 'volume', label: 'Volume & Spread Lab' },
                 { id: 'camera', label: 'Camera Angles' },
@@ -203,6 +211,88 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 className="chrono-slider w-full disabled:opacity-40"
                 aria-label="Unwrap 3D cylinder into flat 2D minute candle chart"
               />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'signals' && diagnostics && (
+          <div className="mt-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  className={`font-semibold ${
+                    diagnostics.biasTone === 'bull'
+                      ? 'text-emerald-400'
+                      : diagnostics.biasTone === 'bear'
+                        ? 'text-rose-400'
+                        : 'text-amber-300'
+                  }`}
+                >
+                  {diagnostics.biasLabel}
+                </span>
+                <span className="text-slate-600">·</span>
+                <span className="text-slate-300">{diagnostics.rationale}</span>
+              </div>
+
+              {onToggleAnalysisVector && (
+                <button
+                  type="button"
+                  onClick={onToggleAnalysisVector}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    showAnalysisVector
+                      ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
+                      : 'border-slate-800 bg-[#070a0f] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {showAnalysisVector ? '3D Centroid & Pitch: On' : '3D Centroid & Pitch: Off'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5 text-[11px] font-mono-tabular border-t border-slate-800/80 pt-2">
+              <div>
+                <div className="text-slate-400">Aspect (2R / H)</div>
+                <div className="text-white font-semibold">{diagnostics.aspectRatio.toFixed(2)}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Close in Range (CLV)</div>
+                <div
+                  className={
+                    diagnostics.closeLocationValue >= 0
+                      ? 'text-emerald-400 font-semibold'
+                      : 'text-rose-400 font-semibold'
+                  }
+                >
+                  {diagnostics.closeLocationValue >= 0 ? '+' : ''}
+                  {diagnostics.closeLocationValue.toFixed(2)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">End vs VWAP</div>
+                <div
+                  className={
+                    diagnostics.closeVsVwapPct >= 0
+                      ? 'text-emerald-400 font-semibold'
+                      : 'text-rose-400 font-semibold'
+                  }
+                >
+                  {diagnostics.closeVsVwapPct >= 0 ? '+' : ''}
+                  {diagnostics.closeVsVwapPct.toFixed(2)}%
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Final 25% Vol Share</div>
+                <div className="text-amber-300 font-semibold">
+                  {diagnostics.lateQuarterVolumeSharePct.toFixed(1)}%
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Helix Pitch (α)</div>
+                <div className="text-sky-300 font-semibold">
+                  {diagnostics.helixPitchDeg >= 0 ? '+' : ''}
+                  {diagnostics.helixPitchDeg.toFixed(1)}°
+                </div>
+              </div>
             </div>
           </div>
         )}

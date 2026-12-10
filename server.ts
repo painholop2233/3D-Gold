@@ -77,12 +77,16 @@ async function fetchYahooChart(interval: string, range: string): Promise<YahooCh
   let lastError: Error | null = null;
 
   for (const host of hosts) {
-    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(SYMBOL)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
+    const cacheBuster = Date.now();
+    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(SYMBOL)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}&includePrePost=true&_=${cacheBuster}`;
     try {
       const res = await fetch(url, {
+        cache: 'no-store',
         headers: {
           'User-Agent': 'Mozilla/5.0',
           Accept: '*/*',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
         },
       });
       if (!res.ok) {
@@ -303,9 +307,20 @@ async function getLiveTodayData(force = false) {
   }
   return dedupe('live-2d', async () => {
     try {
-      const raw = await fetchYahooChart('5m', '2d');
+      const raw = await fetchYahooChart('1m', '2d');
       const parsed = extractRawBars(raw);
       const tenMinCandles = aggregateToTenMinuteCandles(parsed.bars);
+      if (tenMinCandles.length > 0 && parsed.quote.regularMarketPrice > 0) {
+        const lastIdx = tenMinCandles.length - 1;
+        const last = tenMinCandles[lastIdx];
+        const livePrice = parsed.quote.regularMarketPrice;
+        tenMinCandles[lastIdx] = {
+          ...last,
+          close: livePrice,
+          high: Math.max(last.high, livePrice),
+          low: Math.min(last.low, livePrice),
+        };
+      }
       const data = { quote: parsed.quote, tenMinCandles };
       liveTodayCache = { data, expiresAt: Date.now() + 15_000 };
       return data;
@@ -317,19 +332,28 @@ async function getLiveTodayData(force = false) {
 }
 
 async function buildYtdPayload(force = false): Promise<ComexYtdResponse> {
-  const [daily, sixtyDay] = await Promise.all([
+  const [daily, sixtyDay, live] = await Promise.all([
     getYtdDailyData(force),
     getSixtyDayTenMinData(force),
+    getLiveTodayData(force),
   ]);
 
   const tenMinDatesSet = new Set<string>();
   for (const c of sixtyDay.candles) {
     tenMinDatesSet.add(c.date);
   }
+  for (const c of live.tenMinCandles) {
+    tenMinDatesSet.add(c.date);
+  }
   const tenMinAvailableDates = Array.from(tenMinDatesSet).sort();
 
-  // Merge fresher live quote from 5m stream when available
-  const quote = sixtyDay.quote.marketTime >= daily.quote.marketTime ? sixtyDay.quote : daily.quote;
+  // Always prefer the freshest 1m live quote
+  const quote =
+    live.quote.marketTime >= sixtyDay.quote.marketTime && live.quote.marketTime >= daily.quote.marketTime
+      ? live.quote
+      : sixtyDay.quote.marketTime >= daily.quote.marketTime
+        ? sixtyDay.quote
+        : daily.quote;
 
   return {
     quote,
@@ -364,22 +388,27 @@ async function buildDayPayload(requestedDate: string, force = false): Promise<Co
   }
 
   // Fallback for Jan-Sep YTD dates outside Yahoo's 60-day 5m window: real 1h COMEX bars
-  const hourly = await getYtdHourlyData(force);
+  const [hourly, live] = await Promise.all([
+    getYtdHourlyData(force),
+    getLiveTodayData(force),
+  ]);
   const hourlyForDate = hourly.filter((c) => c.date === requestedDate);
 
   return {
     date: requestedDate,
     granularity: '1h',
     candles: hourlyForDate,
-    quote: sixtyDay.quote,
+    quote: live.quote,
     tenMinMinDate,
   };
 }
 
-async function buildStreamPayload(): Promise<ComexStreamPayload> {
+const LIVE_UPDATE_INTERVAL_MS = 60_000;
+
+async function buildStreamPayload(force = false): Promise<ComexStreamPayload> {
   const [live, daily] = await Promise.all([
-    getLiveTodayData(false),
-    getYtdDailyData(false),
+    getLiveTodayData(force),
+    getYtdDailyData(force),
   ]);
   const todayDate =
     daily.bars[daily.bars.length - 1]?.date ??
@@ -387,13 +416,25 @@ async function buildStreamPayload(): Promise<ComexStreamPayload> {
     formatNyDate(Math.floor(Date.now() / 1000));
 
   const todayTenMinCandles = live.tenMinCandles.filter((c) => c.date === todayDate);
-  const latestDailyCandle = daily.bars[daily.bars.length - 1] ?? null;
+  const rawLatestDaily = daily.bars[daily.bars.length - 1] ?? null;
+  const latestDailyCandle =
+    rawLatestDaily && rawLatestDaily.date === todayDate && live.quote.regularMarketPrice > 0
+      ? {
+          ...rawLatestDaily,
+          close: live.quote.regularMarketPrice,
+          high: Math.max(rawLatestDaily.high, live.quote.dayHigh, live.quote.regularMarketPrice),
+          low: Math.min(rawLatestDaily.low, live.quote.dayLow, live.quote.regularMarketPrice),
+          volume: Math.max(rawLatestDaily.volume, live.quote.dayVolume),
+        }
+      : rawLatestDaily;
 
   return {
     quote: live.quote,
     latestDailyCandle,
     todayDate,
     todayTenMinCandles,
+    updateIntervalSec: 60,
+    serverTime: Date.now(),
   };
 }
 
@@ -438,21 +479,33 @@ async function startServer() {
     }
   });
 
+  app.get('/api/comex-gold/live', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const payload = await buildStreamPayload(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      console.error('Failed to fetch live COMEX Gold quote:', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch live COMEX Gold price',
+      });
+    }
+  });
+
   app.get('/api/comex-gold/stream', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     let closed = false;
-    req.on('close', () => {
-      closed = true;
-    });
 
-    const pushUpdate = async () => {
+    const pushUpdate = async (forceRefresh: boolean) => {
       if (closed) return;
       try {
-        const payload = await buildStreamPayload();
+        const payload = await buildStreamPayload(forceRefresh);
         if (!closed) {
           res.write(`event: tick\ndata: ${JSON.stringify(payload)}\n\n`);
         }
@@ -467,13 +520,21 @@ async function startServer() {
       }
     };
 
-    await pushUpdate();
+    await pushUpdate(true);
     const intervalId = setInterval(() => {
-      void pushUpdate();
+      void pushUpdate(true);
+    }, LIVE_UPDATE_INTERVAL_MS);
+
+    const keepaliveId = setInterval(() => {
+      if (!closed) {
+        res.write(': keepalive\n\n');
+      }
     }, 15_000);
 
     req.on('close', () => {
+      closed = true;
       clearInterval(intervalId);
+      clearInterval(keepaliveId);
     });
   });
 

@@ -50,4 +50,6 @@ export interface ComexStreamPayload {
   latestDailyCandle: ComexCandle | null;
   todayDate: string;
   todayTenMinCandles: ComexCandle[];
+  updateIntervalSec: number;
+  serverTime: number;
 }

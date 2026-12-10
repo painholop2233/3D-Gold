@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  computeCylindricalDiagnostics,
   computeCylindricalMetrics,
   CylindricalMappingConfig,
   CylindricalMetrics,
@@ -22,6 +23,7 @@ export interface CylindricalViewportProps {
   unwrapTarget: number; // 0 = 3D Cylinder, 1 = Flat 2D Chart
   radialVolumeEncoding: boolean;
   showVolumeShell: boolean;
+  showAnalysisVector?: boolean;
   viewMode: ViewMode;
   cameraPreset: CameraPreset;
   cameraPresetNonce: number;
@@ -85,6 +87,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
   unwrapTarget,
   radialVolumeEncoding,
   showVolumeShell,
+  showAnalysisVector = true,
   viewMode,
   cameraPreset,
   cameraPresetNonce,
@@ -109,6 +112,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
     unwrapTarget,
     radialVolumeEncoding,
     showVolumeShell,
+    showAnalysisVector,
     viewMode,
     selectedMinute,
     hoveredMinute: null as number | null,
@@ -124,6 +128,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
     unwrapTarget,
     radialVolumeEncoding,
     showVolumeShell,
+    showAnalysisVector,
     viewMode,
     selectedMinute,
     hoveredMinute: stateRef.current.hoveredMinute,
@@ -345,6 +350,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
     let heroVolumeCapMat: THREE.MeshBasicMaterial | null = null;
     let heroDialGroup: THREE.Group | null = null;
     let heroRingGroup: THREE.Group | null = null;
+    let heroAnalysisGroup: THREE.Group | null = null;
     let heroMetrics: CylindricalMetrics | null = null;
     let compareClickMeshes: THREE.Mesh[] = [];
     const disposableGeometries: THREE.BufferGeometry[] = [];
@@ -378,6 +384,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
       heroVolumeCapMat = null;
       heroDialGroup = null;
       heroRingGroup = null;
+      heroAnalysisGroup = null;
     }
 
     function createPlinthGroup(plinthRadius: number): THREE.Group {
@@ -589,6 +596,85 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
         });
       });
 
+      // 5. 3D Volume-Weighted Centroid & Start-to-End Pitch Chord (Next-Day Signal Geometry)
+      if (s.showAnalysisVector && candles.length > 1) {
+        const diag = computeCylindricalDiagnostics(
+          session,
+          metrics,
+          s.config.volumeMultiplier,
+          s.config.spreadMultiplier,
+        );
+        heroAnalysisGroup = new THREE.Group();
+
+        const centroidMat = new THREE.MeshStandardMaterial({
+          color: 0xc4b5fd,
+          emissive: 0x7c3aed,
+          emissiveIntensity: 0.75,
+          metalness: 0.35,
+          roughness: 0.2,
+        });
+        disposableMaterials.push(centroidMat);
+
+        const centroidGeo = new THREE.SphereGeometry(0.115, 24, 24);
+        disposableGeometries.push(centroidGeo);
+        const centroidNode = new THREE.Mesh(centroidGeo, centroidMat);
+        centroidNode.position.set(diag.centroidX, diag.centroidY, diag.centroidZ);
+        heroAnalysisGroup.add(centroidNode);
+
+        // Halo ring around centroid
+        const centroidHaloGeo = new THREE.TorusGeometry(0.19, 0.014, 10, 36);
+        disposableGeometries.push(centroidHaloGeo);
+        const centroidHalo = new THREE.Mesh(centroidHaloGeo, vwapRingMat);
+        centroidHalo.rotation.x = Math.PI / 2;
+        centroidHalo.position.set(diag.centroidX, diag.centroidY, diag.centroidZ);
+        heroAnalysisGroup.add(centroidHalo);
+
+        // Radial balance spoke from central spine (0, centroidY, 0) to 3D volume centroid
+        const radialSpokeGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, diag.centroidY, 0),
+          new THREE.Vector3(diag.centroidX, diag.centroidY, diag.centroidZ),
+          new THREE.Vector3(diag.centroidX, metrics.yEnd, diag.centroidZ),
+        ]);
+        disposableGeometries.push(radialSpokeGeo);
+        const radialSpokeMat = new THREE.LineBasicMaterial({
+          color: 0xa78bfa,
+          transparent: true,
+          opacity: 0.85,
+        });
+        disposableMaterials.push(radialSpokeMat);
+        heroAnalysisGroup.add(new THREE.Line(radialSpokeGeo, radialSpokeMat));
+
+        // 3D Start -> Centroid -> End Pitch Vector
+        const count = candles.length;
+        const phiStart = ((0 - (count - 1) / 2) / count) * Math.PI * 2;
+        const phiEnd = (((count - 1) - (count - 1) / 2) / count) * Math.PI * 2;
+        const pStart = new THREE.Vector3(
+          metrics.radius * Math.sin(phiStart),
+          metrics.yStart,
+          metrics.radius * Math.cos(phiStart),
+        );
+        const pMid = new THREE.Vector3(diag.centroidX, diag.centroidY, diag.centroidZ);
+        const pEnd = new THREE.Vector3(
+          metrics.radius * Math.sin(phiEnd),
+          metrics.yEnd,
+          metrics.radius * Math.cos(phiEnd),
+        );
+        const curve = new THREE.CatmullRomCurve3([pStart, pMid, pEnd]);
+        const tubeGeo = new THREE.TubeGeometry(curve, 36, 0.022, 8, false);
+        disposableGeometries.push(tubeGeo);
+        const tubeMat = new THREE.MeshStandardMaterial({
+          color: metrics.isBullishHour ? 0x34d399 : 0xfb7185,
+          emissive: metrics.isBullishHour ? 0x065f46 : 0x9f1239,
+          emissiveIntensity: 0.55,
+          metalness: 0.45,
+          roughness: 0.25,
+        });
+        disposableMaterials.push(tubeMat);
+        heroAnalysisGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+
+        chartRoot.add(heroAnalysisGroup);
+      }
+
       shadowPlane.visible = true;
       shadowPlane.scale.setScalar(1);
       shadowPlane.position.set(0, 0.004, 0);
@@ -748,6 +834,9 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
       }
       if (heroRingGroup) {
         heroRingGroup.visible = unwrap < 0.85;
+      }
+      if (heroAnalysisGroup) {
+        heroAnalysisGroup.visible = s.showAnalysisVector && unwrap < 0.65;
       }
 
       heroCandleEntries.forEach((entry, idx) => {
@@ -1070,7 +1159,7 @@ export const CylindricalChartViewport: React.FC<CylindricalViewportProps> = ({
   // Rebuild 3D geometry cleanly when session data, volume/spread sliders, height basis, or view mode change
   useEffect(() => {
     sceneApiRef.current?.rebuildGeometry();
-  }, [sessions, activeSessionId, config, radialVolumeEncoding, showVolumeShell, viewMode]);
+  }, [sessions, activeSessionId, config, radialVolumeEncoding, showVolumeShell, showAnalysisVector, viewMode]);
 
   // Smoothly animate unwrap slider or candle selection highlight
   useEffect(() => {
