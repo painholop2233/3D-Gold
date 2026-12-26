@@ -2,7 +2,7 @@ import type {
   ComexCandle,
   CylinderShadowCatalogRow,
   NextDayDirection,
-} from '../types/comexGold';
+} from '../types/comexGold.ts';
 
 export interface ShadowProfileClassification {
   shadowName: string;

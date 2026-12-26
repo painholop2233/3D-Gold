@@ -1,5 +1,5 @@
-import type { HourlySession, MinuteCandle } from '../math/cylindricalChartMath';
-import type { ComexCandle } from '../types/comexGold';
+import type { HourlySession, MinuteCandle } from '../math/cylindricalChartMath.ts';
+import type { ComexCandle } from '../types/comexGold.ts';
 
 /**
  * Converts a real COMEX Gold (GC=F) intraday day's 10-minute or 1-hour candles

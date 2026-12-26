@@ -5,13 +5,13 @@ import {
   type CylindricalMappingConfig,
   type CylindricalMetrics,
   type HourlySession,
-} from './cylindricalChartMath';
+} from './cylindricalChartMath.ts';
 import type {
   ComexCandle,
   CylinderFigureCatalogRow,
   NextDayDirection,
-} from '../types/comexGold';
-import { comexCandlesToCylinderSession } from '../utils/comexCylinderAdapter';
+} from '../types/comexGold.ts';
+import { comexCandlesToCylinderSession } from '../utils/comexCylinderAdapter.ts';
 
 /** Threshold (|nextClose - close| / close <= 0.20%) defining sideways/flat next-day movement */
 export const NEXT_DAY_FLAT_THRESHOLD_PCT = 0.2;
