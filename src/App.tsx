@@ -4,14 +4,23 @@ import {
   BarChart3,
   BookOpen,
   Cylinder,
+  Layers,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  Table2,
   X,
 } from 'lucide-react';
 import { CandlestickCanvasChart } from './components/CandlestickCanvasChart';
 import { ControlDock } from './components/ControlDock';
+import { FigureCatalogTab } from './components/FigureCatalogTab';
 import { MathGuideModal } from './components/MathGuideModal';
+import { ShadowCatalogTab } from './components/ShadowCatalogTab';
+import {
+  analyzeComexDayCylinder,
+  DEFAULT_COMEX_CYLINDER_CONFIG,
+} from './math/cylinderFigureCatalog';
+import { analyzeComexDayShadows } from './math/cylinderShadowCatalog';
 import {
   computeCylindricalDiagnostics,
   computeCylindricalMetrics,
@@ -25,14 +34,16 @@ import {
 } from './three/CylindricalChartViewport';
 import type {
   ComexCandle,
+  ComexCylinderCatalogResponse,
   ComexDayResponse,
   ComexQuote,
+  ComexShadowCatalogResponse,
   ComexStreamPayload,
   ComexYtdResponse,
 } from './types/comexGold';
 import { comexCandlesToCylinderSession } from './utils/comexCylinderAdapter';
 
-type WorkspaceView = 'charts' | 'cylinder';
+type WorkspaceView = 'charts' | 'cylinder' | 'catalog' | 'shadows';
 type IntradaySessionFilter = 'all' | 'ny-core';
 
 const MONTH_OPTIONS = [
@@ -51,15 +62,7 @@ const MONTH_OPTIONS = [
   { id: '01', label: 'Jan' },
 ];
 
-const DEFAULT_CYLINDER_CONFIG: CylindricalMappingConfig = {
-  envelopeWorldHeight: 4.8,
-  baseY: 0.45,
-  // Calibrated for COMEX Gold contract volume (~100k–300k contracts/day)
-  volumeScalePerMillion: 155,
-  heightBasis: 'start-end',
-  volumeMultiplier: 1.0,
-  spreadMultiplier: 1.0,
-};
+const DEFAULT_CYLINDER_CONFIG: CylindricalMappingConfig = DEFAULT_COMEX_CYLINDER_CONFIG;
 
 function formatTimeFromUnix(unixSec: number): string {
   try {
@@ -86,6 +89,12 @@ export default function App() {
   const [ytdLoading, setYtdLoading] = useState<boolean>(true);
   const [dayLoading, setDayLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [catalogData, setCatalogData] = useState<ComexCylinderCatalogResponse | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [shadowCatalogData, setShadowCatalogData] = useState<ComexShadowCatalogResponse | null>(null);
+  const [shadowCatalogLoading, setShadowCatalogLoading] = useState<boolean>(false);
+  const [shadowCatalogError, setShadowCatalogError] = useState<string | null>(null);
 
   // Live streaming controls (once per minute / 60s cadence)
   const [liveEnabled, setLiveEnabled] = useState<boolean>(true);
@@ -198,10 +207,52 @@ export default function App() {
     }
   }, [commitQuote]);
 
-  // Initial YTD load
+  const fetchCatalog = useCallback(async (force = false) => {
+    setCatalogLoading(true);
+    try {
+      const res = await fetch(
+        `/api/comex-gold/cylinder-catalog?${force ? 'force=1&' : ''}_=${Date.now()}`,
+        { cache: 'no-store' },
+      );
+      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      const json = (await res.json()) as ComexCylinderCatalogResponse;
+      setCatalogData(json);
+      setCatalogError(null);
+    } catch (err) {
+      setCatalogError(
+        err instanceof Error ? err.message : 'Unable to load 3D figure catalog',
+      );
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  const fetchShadowCatalog = useCallback(async (force = false) => {
+    setShadowCatalogLoading(true);
+    try {
+      const res = await fetch(
+        `/api/comex-gold/shadow-catalog?${force ? 'force=1&' : ''}_=${Date.now()}`,
+        { cache: 'no-store' },
+      );
+      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      const json = (await res.json()) as ComexShadowCatalogResponse;
+      setShadowCatalogData(json);
+      setShadowCatalogError(null);
+    } catch (err) {
+      setShadowCatalogError(
+        err instanceof Error ? err.message : 'Unable to load 3D shadow catalog',
+      );
+    } finally {
+      setShadowCatalogLoading(false);
+    }
+  }, []);
+
+  // Initial YTD + 3D figure & shadow catalog load
   useEffect(() => {
     void fetchYtd(false);
-  }, [fetchYtd]);
+    void fetchCatalog(false);
+    void fetchShadowCatalog(false);
+  }, [fetchYtd, fetchCatalog, fetchShadowCatalog]);
 
   // Load intraday 10-minute (or 1h archive) candles whenever selectedDate changes
   useEffect(() => {
@@ -258,6 +309,67 @@ export default function App() {
           granularity: '10m',
           candles: merged,
           quote: payload.quote,
+        };
+      });
+    }
+
+    // Keep today's 3D figure catalog classification synchronized on live ticks
+    if (payload.todayTenMinCandles.length > 0) {
+      const updatedTodayRow = analyzeComexDayCylinder(
+        payload.todayDate,
+        payload.todayTenMinCandles,
+        '10m',
+      );
+      setCatalogData((prev) => {
+        if (!prev) return prev;
+        const rows = [...prev.rows];
+        const idx = rows.findIndex((r) => r.date === payload.todayDate);
+        if (idx >= 0) {
+          rows[idx] = {
+            ...updatedTodayRow,
+            nextDayDirection: rows[idx].nextDayDirection,
+            nextDayChangePct: rows[idx].nextDayChangePct,
+            nextDayDate: rows[idx].nextDayDate,
+          };
+        } else {
+          rows.unshift(updatedTodayRow);
+        }
+        const uniqueShapes = new Set(rows.map((r) => r.abstractName)).size;
+        return {
+          ...prev,
+          rows,
+          uniqueShapes,
+          totalDays: rows.length,
+          generatedAt: Date.now(),
+        };
+      });
+
+      const updatedTodayShadowRow = analyzeComexDayShadows(
+        payload.todayDate,
+        payload.todayTenMinCandles,
+        '10m',
+      );
+      setShadowCatalogData((prev) => {
+        if (!prev) return prev;
+        const rows = [...prev.rows];
+        const idx = rows.findIndex((r) => r.date === payload.todayDate);
+        if (idx >= 0) {
+          rows[idx] = {
+            ...updatedTodayShadowRow,
+            nextDayDirection: rows[idx].nextDayDirection,
+            nextDayChangePct: rows[idx].nextDayChangePct,
+            nextDayDate: rows[idx].nextDayDate,
+          };
+        } else {
+          rows.unshift(updatedTodayShadowRow);
+        }
+        const uniqueProfiles = new Set(rows.map((r) => r.shadowName)).size;
+        return {
+          ...prev,
+          rows,
+          uniqueProfiles,
+          totalDays: rows.length,
+          generatedAt: Date.now(),
         };
       });
     }
@@ -418,6 +530,8 @@ export default function App() {
     setNextUpdateSec(60);
     void fetchLiveNow();
     void fetchYtd(true);
+    void fetchCatalog(true);
+    void fetchShadowCatalog(true);
     if (selectedDate) void fetchDay(selectedDate, true);
   };
 
@@ -494,6 +608,30 @@ export default function App() {
             >
               <Cylinder className="h-3.5 w-3.5" />
               <span>3D Volume Cylinder</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('catalog')}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                workspaceView === 'catalog'
+                  ? 'bg-slate-800 text-amber-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Table2 className="h-3.5 w-3.5" />
+              <span>Таблица 3D фигур</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('shadows')}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                workspaceView === 'shadows'
+                  ? 'bg-slate-800 text-amber-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>Анализ теней</span>
             </button>
           </div>
 
@@ -820,6 +958,30 @@ export default function App() {
             </section>
           </div>
         </div>
+      ) : workspaceView === 'catalog' ? (
+        <FigureCatalogTab
+          catalog={catalogData}
+          loading={catalogLoading}
+          error={catalogError}
+          selectedDate={selectedDate}
+          onRetry={() => void fetchCatalog(true)}
+          onOpenIn3D={(date) => {
+            setSelectedDate(date);
+            setWorkspaceView('cylinder');
+          }}
+        />
+      ) : workspaceView === 'shadows' ? (
+        <ShadowCatalogTab
+          catalog={shadowCatalogData}
+          loading={shadowCatalogLoading}
+          error={shadowCatalogError}
+          selectedDate={selectedDate}
+          onRetry={() => void fetchShadowCatalog(true)}
+          onOpenIn3D={(date) => {
+            setSelectedDate(date);
+            setWorkspaceView('cylinder');
+          }}
+        />
       ) : (
         /* Integrated 3D Cylindrical Volume View powered by live COMEX Gold data */
         <div className="relative min-h-0 flex-1 overflow-hidden">

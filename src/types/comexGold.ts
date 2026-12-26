@@ -53,3 +53,53 @@ export interface ComexStreamPayload {
   updateIntervalSec: number;
   serverTime: number;
 }
+
+export type NextDayDirection = 'рост' | 'падение' | 'флет';
+
+export interface CylinderFigureCatalogRow {
+  date: string;
+  abstractName: string;
+  nextDayDirection: NextDayDirection | null;
+  nextDayChangePct: number | null;
+  nextDayDate: string | null;
+  family: string;
+  granularity: '10m' | '1h';
+  candleCount: number;
+  aspectRatio: number;
+  helixPitchDeg: number;
+  closeLocationValue: number;
+  netRatio: number;
+  shapeSummary: string;
+}
+
+export interface ComexCylinderCatalogResponse {
+  rows: CylinderFigureCatalogRow[];
+  uniqueShapes: number;
+  totalDays: number;
+  generatedAt: number;
+}
+
+export interface CylinderShadowCatalogRow {
+  date: string;
+  shadowName: string;
+  shadowFamily: string;
+  nextDayDirection: NextDayDirection | null;
+  nextDayChangePct: number | null;
+  nextDayDate: string | null;
+  granularity: '10m' | '1h';
+  candleCount: number;
+  upperCapShadowPct: number;
+  lowerCapShadowPct: number;
+  wickAsymmetry: number;
+  wickToBodyRatio: number;
+  shadowSummary: string;
+}
+
+export interface ComexShadowCatalogResponse {
+  rows: CylinderShadowCatalogRow[];
+  uniqueProfiles: number;
+  totalDays: number;
+  generatedAt: number;
+}
+
+

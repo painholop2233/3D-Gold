@@ -2,12 +2,21 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  analyzeComexDayCylinder,
+  computeNextDayDirection,
+} from './src/math/cylinderFigureCatalog.ts';
+import { analyzeComexDayShadows } from './src/math/cylinderShadowCatalog.ts';
 import type {
   ComexCandle,
+  ComexCylinderCatalogResponse,
   ComexDayResponse,
   ComexQuote,
+  ComexShadowCatalogResponse,
   ComexStreamPayload,
   ComexYtdResponse,
+  CylinderFigureCatalogRow,
+  CylinderShadowCatalogRow,
 } from './src/types/comexGold.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -438,6 +447,117 @@ async function buildStreamPayload(force = false): Promise<ComexStreamPayload> {
   };
 }
 
+async function collectCatalogDaySessions(force = false) {
+  const [daily, sixtyDay, hourly, live] = await Promise.all([
+    getYtdDailyData(force),
+    getSixtyDayTenMinData(force),
+    getYtdHourlyData(force),
+    getLiveTodayData(force),
+  ]);
+
+  const tenMinByDate = new Map<string, ComexCandle[]>();
+  for (const c of sixtyDay.candles) {
+    const arr = tenMinByDate.get(c.date);
+    if (arr) arr.push(c);
+    else tenMinByDate.set(c.date, [c]);
+  }
+  for (const c of live.tenMinCandles) {
+    const arr = tenMinByDate.get(c.date) ?? [];
+    const idx = arr.findIndex((x) => x.timestamp === c.timestamp);
+    if (idx >= 0) arr[idx] = c;
+    else arr.push(c);
+    tenMinByDate.set(c.date, arr);
+  }
+
+  const hourlyByDate = new Map<string, ComexCandle[]>();
+  for (const c of hourly) {
+    const arr = hourlyByDate.get(c.date);
+    if (arr) arr.push(c);
+    else hourlyByDate.set(c.date, [c]);
+  }
+
+  const effectiveDailyBars = daily.bars.map((bar, idx) => {
+    if (idx === daily.bars.length - 1 && live.quote.regularMarketPrice > 0) {
+      return { ...bar, close: live.quote.regularMarketPrice };
+    }
+    return bar;
+  });
+
+  const sessions: Array<{
+    date: string;
+    granularity: '10m' | '1h';
+    candles: ComexCandle[];
+    nextMove: ReturnType<typeof computeNextDayDirection>;
+    nextDate: string | null;
+  }> = [];
+
+  for (let i = effectiveDailyBars.length - 1; i >= 0; i--) {
+    const dayBar = effectiveDailyBars[i];
+    const nextBar = i + 1 < effectiveDailyBars.length ? effectiveDailyBars[i + 1] : null;
+    const tenMin = tenMinByDate.get(dayBar.date);
+    const useTenMin = Boolean(tenMin && tenMin.length > 0);
+    const candles = useTenMin
+      ? [...tenMin!].sort((a, b) => a.timestamp - b.timestamp)
+      : [...(hourlyByDate.get(dayBar.date) ?? [dayBar])].sort((a, b) => a.timestamp - b.timestamp);
+
+    sessions.push({
+      date: dayBar.date,
+      granularity: useTenMin ? '10m' : '1h',
+      candles,
+      nextMove: computeNextDayDirection(dayBar.close, nextBar ? nextBar.close : null),
+      nextDate: nextBar ? nextBar.date : null,
+    });
+  }
+
+  return sessions;
+}
+
+async function buildCylinderCatalog(force = false): Promise<ComexCylinderCatalogResponse> {
+  const sessions = await collectCatalogDaySessions(force);
+  const rows: CylinderFigureCatalogRow[] = [];
+  const uniqueNames = new Set<string>();
+
+  for (const s of sessions) {
+    const row = analyzeComexDayCylinder(s.date, s.candles, s.granularity, {
+      direction: s.nextMove.direction,
+      changePct: s.nextMove.changePct,
+      nextDate: s.nextDate,
+    });
+    rows.push(row);
+    uniqueNames.add(row.abstractName);
+  }
+
+  return {
+    rows,
+    uniqueShapes: uniqueNames.size,
+    totalDays: rows.length,
+    generatedAt: Date.now(),
+  };
+}
+
+async function buildShadowCatalog(force = false): Promise<ComexShadowCatalogResponse> {
+  const sessions = await collectCatalogDaySessions(force);
+  const rows: CylinderShadowCatalogRow[] = [];
+  const uniqueProfiles = new Set<string>();
+
+  for (const s of sessions) {
+    const row = analyzeComexDayShadows(s.date, s.candles, s.granularity, {
+      direction: s.nextMove.direction,
+      changePct: s.nextMove.changePct,
+      nextDate: s.nextDate,
+    });
+    rows.push(row);
+    uniqueProfiles.add(row.shadowName);
+  }
+
+  return {
+    rows,
+    uniqueProfiles: uniqueProfiles.size,
+    totalDays: rows.length,
+    generatedAt: Date.now(),
+  };
+}
+
 async function startServer() {
   const app = express();
 
@@ -475,6 +595,34 @@ async function startServer() {
       console.error(`Failed to fetch COMEX Gold day ${dateParam}:`, err);
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to fetch COMEX Gold intraday data',
+      });
+    }
+  });
+
+  app.get('/api/comex-gold/cylinder-catalog', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const payload = await buildCylinderCatalog(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      console.error('Failed to build COMEX Gold 3D figure catalog:', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to analyze COMEX Gold 3D figures',
+      });
+    }
+  });
+
+  app.get('/api/comex-gold/shadow-catalog', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const payload = await buildShadowCatalog(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      console.error('Failed to build COMEX Gold 3D shadow catalog:', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to analyze COMEX Gold 3D shadows',
       });
     }
   });
